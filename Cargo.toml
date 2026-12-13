@@ -1,0 +1,30 @@
+[package]
+name = "sorane-font"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+description = "Generate page-specific WOFF2 webfonts with ruby and Unicode variation sequence coverage"
+repository = "https://github.com/sorane-dev/font"
+readme = "README.md"
+keywords = ["font", "woff2", "subsetting", "japanese", "opentype"]
+categories = ["command-line-utilities", "web-programming"]
+
+[features]
+default = ["cli", "html"]
+cli = ["dep:clap", "html"]
+html = ["dep:scraper"]
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"], optional = true }
+read-fonts = { version = "0.47", default-features = false, features = ["std"] }
+scraper = { version = "0.29", default-features = false, optional = true }
+skera = "0.10"
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
+thiserror = "2"
+ttf2woff2 = { version = "0.14", default-features = false }
+
+[[bin]]
+name = "sorane-font"
+path = "src/main.rs"
+required-features = ["cli"]
