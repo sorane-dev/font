@@ -1,10 +1,13 @@
-use std::fs::{self, File};
-use std::io::{self, Write};
-use std::path::PathBuf;
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
-use sorane_font::{Coverage, FontFace, subset_woff2};
+use sorane_font::{Coverage, Error, FontFace, MAX_FONT_BYTES, MAX_HTML_BYTES, subset_woff2};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -58,8 +61,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         weight: cli.weight..=cli.max_weight.unwrap_or(cli.weight),
     }
     .to_css()?;
-    let coverage = Coverage::from_html(&fs::read_to_string(cli.html)?);
-    let output = subset_woff2(&fs::read(cli.font)?, &coverage)?;
+    let html_bytes = read_bounded(&cli.html, MAX_HTML_BYTES, "html")?;
+    let html = String::from_utf8(html_bytes)?;
+    let coverage = Coverage::try_from_html(&html)?;
+    let font_bytes = read_bounded(&cli.font, MAX_FONT_BYTES, "font")?;
+    let output = subset_woff2(&font_bytes, &coverage)?;
     File::create_new(&cli.output)?.write_all(&output.woff2)?;
     io::stdout().lock().write_all(css.as_bytes())?;
     if !output.missing_characters.is_empty() || !output.missing_variation_sequences.is_empty() {
@@ -70,4 +76,23 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     Ok(())
+}
+
+fn read_bounded(
+    path: &Path,
+    max_bytes: usize,
+    label: &'static str,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let file = File::open(path)?;
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(Box::new(Error::InputTooLarge {
+            label,
+            size: buf.len(),
+            max: max_bytes,
+        }));
+    }
+    Ok(buf)
 }
