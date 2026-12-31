@@ -71,7 +71,10 @@ impl Coverage {
                     {
                         return Err(Error::InputTooLarge {
                             label: "coverage",
-                            size: coverage.characters.len().max(coverage.variation_sequences.len()),
+                            size: coverage
+                                .characters
+                                .len()
+                                .max(coverage.variation_sequences.len()),
                             max: MAX_COVERAGE_CHARS,
                         });
                     }
@@ -323,9 +326,7 @@ fn validate_font_url(url: &str) -> Result<(), Error> {
             "protocol-relative URLs are disallowed".into(),
         ));
     }
-    let first_delim = trimmed
-        .find(['/', '?', '#'])
-        .unwrap_or(trimmed.len());
+    let first_delim = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
     if let Some(colon) = trimmed[..first_delim].find(':') {
         let scheme: String = trimmed[..colon]
             .chars()
