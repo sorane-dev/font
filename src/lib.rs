@@ -3,6 +3,9 @@
 //! Build a [`Coverage`] from rendered HTML or plain text, then pass it and the
 //! font bytes to [`subset_woff2`]. Use [`FontFace`] to emit the associated CSS.
 
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::ops::RangeInclusive;
@@ -18,28 +21,98 @@ pub struct Coverage {
     variation_sequences: BTreeSet<(char, char)>,
 }
 
+/// Maximum allowed source font size (64 MiB).
+pub const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum allowed HTML input size (16 MiB).
+pub const MAX_HTML_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum allowed HTML ancestor nesting depth.
+pub const MAX_HTML_DEPTH: usize = 128;
+/// Maximum allowed unique characters or variation sequences collected into [`Coverage`].
+pub const MAX_COVERAGE_CHARS: usize = 131_072;
+
 impl Coverage {
-    /// Collect visible text from rendered HTML, including the title and ruby.
-    /// Script, style, templates and HTML `hidden` elements are omitted.
+    /// Collect visible text from rendered HTML, failing closed on oversized or
+    /// deeply nested input.
     #[cfg(feature = "html")]
-    pub fn from_html(html: &str) -> Self {
+    pub fn try_from_html(html: &str) -> Result<Self, Error> {
         use scraper::{ElementRef, Html};
 
+        if html.len() > MAX_HTML_BYTES {
+            return Err(Error::InputTooLarge {
+                label: "html",
+                size: html.len(),
+                max: MAX_HTML_BYTES,
+            });
+        }
         let document = Html::parse_document(html);
         let root = document.root_element();
         let mut coverage = Self::default();
         for node in root.descendants() {
             if let Some(text) = node.value().as_text() {
-                let hidden = node
-                    .ancestors()
-                    .filter_map(ElementRef::wrap)
-                    .any(|element| {
-                        matches!(
+                let mut depth = 0usize;
+                let mut hidden = false;
+                for element in node.ancestors().filter_map(ElementRef::wrap) {
+                    depth = depth.saturating_add(1);
+                    if depth > MAX_HTML_DEPTH {
+                        return Err(Error::HtmlDepthExceeded(MAX_HTML_DEPTH));
+                    }
+                    if matches!(
+                        element.value().name(),
+                        "script" | "style" | "template" | "noscript"
+                    ) || element.attr("hidden").is_some()
+                    {
+                        hidden = true;
+                    }
+                }
+                if !hidden {
+                    coverage.add_text(text);
+                    if coverage.characters.len() >= MAX_COVERAGE_CHARS
+                        || coverage.variation_sequences.len() >= MAX_COVERAGE_CHARS
+                    {
+                        return Err(Error::InputTooLarge {
+                            label: "coverage",
+                            size: coverage
+                                .characters
+                                .len()
+                                .max(coverage.variation_sequences.len()),
+                            max: MAX_COVERAGE_CHARS,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(coverage)
+    }
+
+    /// Collect visible text from rendered HTML, including the title and ruby.
+    /// Script, style, templates and HTML `hidden` elements are omitted.
+    /// Inputs beyond [`MAX_HTML_BYTES`] or [`MAX_HTML_DEPTH`] are safely truncated/skipped.
+    #[cfg(feature = "html")]
+    pub fn from_html(html: &str) -> Self {
+        use scraper::{ElementRef, Html};
+
+        let bounded = truncate_utf8(html, MAX_HTML_BYTES);
+        let document = Html::parse_document(bounded);
+        let root = document.root_element();
+        let mut coverage = Self::default();
+        for node in root.descendants() {
+            if let Some(text) = node.value().as_text() {
+                let mut depth = 0usize;
+                let mut skip = false;
+                for element in node.ancestors().filter_map(ElementRef::wrap) {
+                    depth = depth.saturating_add(1);
+                    if depth > MAX_HTML_DEPTH
+                        || matches!(
                             element.value().name(),
                             "script" | "style" | "template" | "noscript"
-                        ) || element.attr("hidden").is_some()
-                    });
-                if !hidden {
+                        )
+                        || element.attr("hidden").is_some()
+                    {
+                        skip = true;
+                        break;
+                    }
+                }
+                if !skip {
                     coverage.add_text(text);
                 }
             }
@@ -53,13 +126,17 @@ impl Coverage {
         let mut base = None;
         for character in text.chars() {
             if is_variation_selector(character) {
-                if let Some(base) = base.take() {
+                if let Some(base) = base.take()
+                    && self.variation_sequences.len() < MAX_COVERAGE_CHARS
+                {
                     self.variation_sequences.insert((base, character));
                 }
             } else if character.is_control() {
                 base = None;
             } else {
-                self.characters.insert(character);
+                if self.characters.len() < MAX_COVERAGE_CHARS {
+                    self.characters.insert(character);
+                }
                 base = Some(character);
             }
         }
@@ -108,6 +185,28 @@ pub enum Error {
     EmptyFace,
     #[error("font weight must be a range in ascending order from 1 to 1000")]
     InvalidWeight,
+    #[error("{label} input size {size} exceeds maximum allowed {max}")]
+    InputTooLarge {
+        label: &'static str,
+        size: usize,
+        max: usize,
+    },
+    #[error("HTML nesting depth exceeds maximum allowed {0}")]
+    HtmlDepthExceeded(usize),
+    #[error("disallowed font URL: {0}")]
+    InvalidUrl(String),
+}
+
+#[cfg(feature = "html")]
+fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
 }
 
 /// Subset a single TTF or OTF and encode it as WOFF2 with pure Rust dependencies.
@@ -116,6 +215,13 @@ pub enum Error {
 /// OpenType subset is checked for mapped characters and variation sequences
 /// before WOFF2 encoding.
 pub fn subset_woff2(font_bytes: &[u8], coverage: &Coverage) -> Result<WebFont, Error> {
+    if font_bytes.len() > MAX_FONT_BYTES {
+        return Err(Error::InputTooLarge {
+            label: "font",
+            size: font_bytes.len(),
+            max: MAX_FONT_BYTES,
+        });
+    }
     let font = FontRef::new(font_bytes)?;
     let charmap = font.charmap();
     let mut wanted = IntSet::empty();
@@ -195,6 +301,7 @@ impl FontFace<'_> {
         if self.family.trim().is_empty() || self.url.trim().is_empty() {
             return Err(Error::EmptyFace);
         }
+        validate_font_url(self.url)?;
         let (start, end) = (*self.weight.start(), *self.weight.end());
         if start == 0 || start > end || end > 1000 {
             return Err(Error::InvalidWeight);
@@ -210,6 +317,28 @@ impl FontFace<'_> {
             css_fragment(self.url),
         ))
     }
+}
+
+fn validate_font_url(url: &str) -> Result<(), Error> {
+    let trimmed = url.trim();
+    if trimmed.starts_with("//") {
+        return Err(Error::InvalidUrl(
+            "protocol-relative URLs are disallowed".into(),
+        ));
+    }
+    let first_delim = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+    if let Some(colon) = trimmed[..first_delim].find(':') {
+        let scheme: String = trimmed[..colon]
+            .chars()
+            .filter(|c| !c.is_control() && !c.is_ascii_whitespace())
+            .collect();
+        if !scheme.eq_ignore_ascii_case("https") {
+            return Err(Error::InvalidUrl(format!(
+                "unsupported URL scheme '{scheme}'; only https or relative paths are allowed"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn css_fragment(value: &str) -> String {

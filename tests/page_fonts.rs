@@ -59,3 +59,80 @@ fn css_quotes_user_text_and_supports_variable_weights() {
     };
     assert!(matches!(invalid.to_css(), Err(Error::InvalidWeight)));
 }
+
+#[test]
+fn rejects_disallowed_font_url_schemes_and_allows_https_and_relative() {
+    for bad in [
+        "javascript:alert(1)",
+        "java\nscript:alert(1)",
+        "data:font/woff2;base64,AAAA",
+        "http://insecure.example/font.woff2",
+        "file:///etc/passwd",
+        "vbscript:msgbox(1)",
+        "blob:https://example.com/123",
+        "//evil.example/font.woff2",
+    ] {
+        let face = FontFace {
+            family: "SafeFont",
+            url: bad,
+            weight: 400..=400,
+        };
+        assert!(
+            matches!(face.to_css(), Err(Error::InvalidUrl(_))),
+            "expected InvalidUrl for {bad:?}"
+        );
+    }
+    for good in [
+        "https://cdn.example/font.woff2",
+        "/assets/font.woff2",
+        "fonts/body.woff2",
+    ] {
+        let face = FontFace {
+            family: "SafeFont",
+            url: good,
+            weight: 400..=400,
+        };
+        assert!(face.to_css().is_ok(), "expected Ok for {good:?}");
+    }
+}
+
+#[test]
+fn rejects_oversized_font_and_handles_corrupted_bytes_without_panic() {
+    let coverage = Coverage::default();
+    let oversized = vec![0u8; sorane_font::MAX_FONT_BYTES + 1];
+    assert!(matches!(
+        subset_woff2(&oversized, &coverage),
+        Err(Error::InputTooLarge { label: "font", .. })
+    ));
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    for len in [0usize, 1, 4, 12, 32, 128, 512] {
+        let bytes: Vec<u8> = (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state & 0xff) as u8
+            })
+            .collect();
+        let _ = subset_woff2(&bytes, &coverage);
+    }
+}
+
+#[cfg(feature = "html")]
+#[test]
+fn enforces_html_depth_limit() {
+    let mut html = String::new();
+    for _ in 0..200 {
+        html.push_str("<div>");
+    }
+    html.push('朝');
+    for _ in 0..200 {
+        html.push_str("</div>");
+    }
+    assert!(matches!(
+        Coverage::try_from_html(&html),
+        Err(Error::HtmlDepthExceeded(_))
+    ));
+    let cov = Coverage::from_html(&html);
+    assert!(cov.characters().next().is_none());
+}
